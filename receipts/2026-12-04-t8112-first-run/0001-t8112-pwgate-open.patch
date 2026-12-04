@@ -1,0 +1,74 @@
+diff -ru a/ane/t6021/ane_t6021_rtclient_main.c b/ane/t6021/ane_t6021_rtclient_main.c
+--- a/ane/t6021/ane_t6021_rtclient_main.c	2026-12-04 14:28:51.091837415 -0500
++++ b/ane/t6021/ane_t6021_rtclient_main.c	2026-12-04 18:07:56.824904420 -0500
+@@ -207,6 +207,17 @@
+ MODULE_PARM_DESC(dyn_pg,
+ 		 "Firmware dynamic power gating of the compute islands between jobs (selene 13.5 only; default 0: islands held on)");
+ 
++/* SiliconFan 0001: open the T8112 PWGATE as the kext's
++ * EnableANEClocksAndPower (type 0x70) does: write 0 to "set" +pwgate_off and
++ * wait for bits 29:28 to clear, before the genpd raise of the ps words.
++ * If it does not open, the old word goes back and the probe refuses with
++ * nothing else touched. Opt-in and untested on hardware: default 0 only reads
++ * the gate, as before. */
++static bool pwgate_open;
++module_param(pwgate_open, bool, 0444);
++MODULE_PARM_DESC(pwgate_open,
++		 "T8112: open PWGATE (set+0x8b8 <- 0, wait for bits 29:28 = 0) before power-on, as macOS does (default 0: read only)");
++
+ #define ANE_LEGACY_ALLOCS 8192
+ #define ANE_LEGACY_BYTES SZ_512M
+ 
+@@ -2376,6 +2387,7 @@
+ 	struct ane_rtclient *ane;
+ 	struct ane_t6021 *a;
+ 	u32 cpu_status, ps_cpu;
++	void __iomem *set = ERR_PTR(-ENODEV);
+ 	u64 rvbar;
+ 	int ret;
+ 
+@@ -2455,6 +2467,36 @@
+ 	ret = ane_rtclient_attach_genpd(ane);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "extra genpd attach\n");
++	if (ane->soc->pwgate_off) {
++		/* Mapped once here: the window is a requested region, so a
++		 * second devm_of_iomap of it would fail. */
++		set = devm_of_iomap(dev, dev->of_node, 2, NULL);
++		if (pwgate_open && !IS_ERR(set)) {
++			u32 before = readl(set + ane->soc->pwgate_off);
++			u32 gate;
++
++			if (before & GENMASK(29, 28)) {
++				writel(0, set + ane->soc->pwgate_off);
++				if (readl_poll_timeout(set + ane->soc->pwgate_off,
++						       gate,
++						       !(gate & GENMASK(29, 28)),
++						       10, 10000)) {
++					writel(before, set + ane->soc->pwgate_off);
++					return dev_err_probe(dev, -ENODEV,
++							     "PWGATE did not open (0x%x after writing 0; 0x%x restored)\n",
++							     gate, before);
++				}
++				/* The gate is now open: every later exit, a
++				 * deferral included, must count as a hardware
++				 * touch, so a failure pins the module and no
++				 * same-boot retry runs (the early exits below
++				 * only read registers otherwise). */
++				*hardware_touched = true;
++				dev_info(dev, "PWGATE opened: 0x%x -> 0x%x\n",
++					 before, gate);
++			}
++		}
++	}
+ 	pm_runtime_enable(dev);
+ 	ret = pm_runtime_resume_and_get(dev);
+ 	if (ret) {
+@@ -2481,7 +2523,6 @@
+ 	 * the ps words. This driver only reads it: an engine read behind a
+ 	 * closed gate is untested, so it refuses first. */
+ 	if (ane->soc->pwgate_off) {
+-		void __iomem *set = devm_of_iomap(dev, dev->of_node, 2, NULL);
+ 		u32 gate = IS_ERR(set) ? U32_MAX :
+ 			   readl(set + ane->soc->pwgate_off);
+ 
