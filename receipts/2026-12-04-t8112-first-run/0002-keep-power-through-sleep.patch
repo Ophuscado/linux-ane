@@ -1,0 +1,65 @@
+diff -ru b/ane/t6021/ane_t6021_rtclient_main.c c/ane/t6021/ane_t6021_rtclient_main.c
+--- b/ane/t6021/ane_t6021_rtclient_main.c	2026-12-04 18:07:56.824904420 -0500
++++ c/ane/t6021/ane_t6021_rtclient_main.c	2026-12-04 18:07:56.837872882 -0500
+@@ -2926,6 +2926,53 @@
+ 	return ret;
+ }
+ 
++/* SiliconFan 0002: keep the ANE powered through system sleep, as the Asahi
++ * DCP driver does for its coprocessor (dcp_platform_suspend). This driver
++ * has no firmware shutdown/restart, and genpd powers every ANE domain off
++ * in suspend_noirq unless the device is on a wakeup path and the domain has
++ * GENPD_FLAG_ACTIVE_WAKEUP; after that the firmware no longer answers.
++ * The pmgr driver sets ACTIVE_WAKEUP only on domains that were on at its
++ * probe, so it is added here for the ANE's own domains. Marks the device and
++ * each per-domain virtual device (the ones genpd suspends) every suspend:
++ * the PM core clears wakeup_path in its prepare phase. */
++static bool sleep_keep_power = true;
++module_param(sleep_keep_power, bool, 0444);
++MODULE_PARM_DESC(sleep_keep_power,
++		 "Keep the ANE power domains on during system sleep so the firmware survives (default 1)");
++
++static int __maybe_unused ane_rtclient_suspend(struct device *dev)
++{
++	struct ane_rtclient_pd *pd;
++	int i;
++
++	if (!sleep_keep_power)
++		return 0;
++	device_set_wakeup_path(dev);
++	mutex_lock(&ane_rtclient_pd_lock);
++	list_for_each_entry(pd, &ane_rtclient_pd_list, list) {
++		if (pd->dev != dev)
++			continue;
++		for (i = 0; i < pd->count; i++) {
++			struct generic_pm_domain *genpd;
++
++			if (!pd->pd_dev[i] || !pd->pd_dev[i]->pm_domain)
++				continue;
++			device_set_wakeup_path(pd->pd_dev[i]);
++			genpd = pd_to_genpd(pd->pd_dev[i]->pm_domain);
++			if (!(genpd->flags & GENPD_FLAG_ACTIVE_WAKEUP)) {
++				genpd->flags |= GENPD_FLAG_ACTIVE_WAKEUP;
++				dev_info(dev, "sleep: %s kept on for system sleep\n",
++					 genpd->name);
++			}
++		}
++	}
++	mutex_unlock(&ane_rtclient_pd_lock);
++	dev_dbg(dev, "sleep: power domains held on\n");
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ane_rtclient_pm_ops, ane_rtclient_suspend, NULL);
++
+ static void ane_rtclient_remove(struct platform_device *pdev)
+ {
+ 	struct ane_rtclient *ane = platform_get_drvdata(pdev);
+@@ -2953,6 +3000,7 @@
+ 		.name = "ane_t6021",
+ 		.of_match_table = ane_rtclient_of_match,
+ 		.suppress_bind_attrs = true,
++		.pm = pm_sleep_ptr(&ane_rtclient_pm_ops),
+ 	},
+ 	.probe = ane_rtclient_probe,
+ 	.remove = ane_rtclient_remove,
